@@ -24,7 +24,7 @@ namespace Compendium
         private static string showWindow = "None"; // "None", "Category", "Celestial", "Group", "Terms"
         private static bool showFontSettings = false;
         private static Dictionary<string, bool>? showOrbitGroupColor;
-        private static bool showVesselDropdown = false;
+        // private static bool showVesselDropdown = false;
         private static string selectedCelestialId = "Compendium Astronomicals Database";
         private static string? selectedOrbitGroupKey = null;
         private static string? selectedOrbitGroupParentBodyKey = null;
@@ -45,6 +45,8 @@ namespace Compendium
         private static bool showDensityChart = true;
         private static bool showPressureChart = true;
         private static bool showTemperatureChart = true;
+        private static string? selectedVessel = null;
+        private static Vehicle? selectedVesselObject = null;
 
         [ModMenuEntry("Compendium Window")]
 
@@ -231,47 +233,48 @@ namespace Compendium
                     ImGui.SameLine();
                     if (ImGui.Button(" V ##VesselButton", new float2(buttonVWidth, 0)))
                     {
-                        showVesselDropdown = !showVesselDropdown;
+                        //showVesselDropdown = !showVesselDropdown;
+                        showWindow = "vessels";
                     }
                     if (ImGui.IsItemHovered())
                     {
                         ImGui.BeginTooltip();
-                        ImGui.Text("Select Active Vessel");
+                        ImGui.Text("Active Vessels");
                         ImGui.EndTooltip();
                     }
-                    if (showVesselDropdown)
-                    {
-                        ImGui.SetNextWindowPos(ImGui.GetItemRectMin() + new float2(0, ImGui.GetItemRectSize().Y), ImGuiCond.Always, (float2?)null);
-                        if (ImGui.Begin("##VesselPicker", ref showVesselDropdown, ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings))
-                        {
-                            var vessels = Universe.CurrentSystem?.All.UnsafeAsList().OfType<Vehicle>().ToList();
-                            bool foundVessels = false;
+                    // if (showVesselDropdown)
+                    // {
+                    //     ImGui.SetNextWindowPos(ImGui.GetItemRectMin() + new float2(0, ImGui.GetItemRectSize().Y), ImGuiCond.Always, (float2?)null);
+                    //     if (ImGui.Begin("##VesselPicker", ref showVesselDropdown, ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings))
+                    //     {
+                    //         var vessels = Universe.CurrentSystem?.All.UnsafeAsList().OfType<Vehicle>().ToList();
+                    //         bool foundVessels = false;
 
-                            if (vessels != null)
-                            {
-                                foreach (var v in vessels)
-                            {
-                                foundVessels = true;
-                                bool isCurrent = Program.ControlledVehicle != null && Program.ControlledVehicle.Id.ToString() == v.Id;
+                    //         if (vessels != null)
+                    //         {
+                    //             foreach (var v in vessels)
+                    //         {
+                    //             foundVessels = true;
+                    //             bool isCurrent = Program.ControlledVehicle != null && Program.ControlledVehicle.Id.ToString() == v.Id;
                                 
-                                if (isCurrent) ImGui.PushStyleColor(ImGuiCol.Text, new float4(0.4f, 1.0f, 0.4f, 1.0f));
-                                ImString vesselLabel = new ImString(v.Id.ToString());
-                                if (ImGui.Selectable(vesselLabel))
-                                {
-                                    Program.ControlledVehicle = v;
-                                    KSA.Universe.MoveCameraTo(v);
-                                    showVesselDropdown = false;
-                                }
-                                if (isCurrent) ImGui.PopStyleColor();
-                            }
-                            if (!foundVessels)
-                            {
-                                ImGui.Text("No vessels in current system");
-                            }
-                            }
-                            ImGui.End();
-                        }
-                    }
+                    //             if (isCurrent) ImGui.PushStyleColor(ImGuiCol.Text, new float4(0.4f, 1.0f, 0.4f, 1.0f));
+                    //             ImString vesselLabel = new ImString(v.Id.ToString());
+                    //             if (ImGui.Selectable(vesselLabel))
+                    //             {
+                    //                 Program.ControlledVehicle = v;
+                    //                 KSA.Universe.MoveCameraTo(v);
+                    //                 showVesselDropdown = false;
+                    //             }
+                    //             if (isCurrent) ImGui.PopStyleColor();
+                    //         }
+                    //         if (!foundVessels)
+                    //         {
+                    //             ImGui.Text("No vessels in current system");
+                    //         }
+                    //         }
+                    //         ImGui.End();
+                    //     }
+                    // }
 
 
 
@@ -328,7 +331,9 @@ namespace Compendium
                 // Always render categories (with or without custom fonts)
                 PushTheFont(1);
 
-                DrawSystemSelector();
+                if (showWindow != "vessels")
+                {
+                    DrawSystemSelector();
    
                 // Category selection buttons
                 ImGui.Text("\nAstronomicals Categories:");
@@ -402,6 +407,26 @@ namespace Compendium
 
                 PopTheFont();
                 ImGui.EndChild();
+                }
+
+                // Lists each currently active vessel, polls for active vessels and lists them in the same format that categories are made using
+                if (showWindow == "vessels")
+                {
+                    ImGui.NewLine();
+                    List<Vehicle>? allVessels = Universe.CurrentSystem?.All.UnsafeAsList().OfType<Vehicle>().ToList();
+                    foreach (Vehicle vessel in allVessels ?? new List<Vehicle>())
+                    {
+                        // makes a 'category' button for each vessel.
+                        if (ImGui.Button(vessel.Id.ToString()))
+                        {
+                            selectedVessel = vessel.Id.ToString();
+                            selectedVesselObject = vessel;
+                        }
+                    }
+                    // finishes the child pane like the other above does
+                    PopTheFont();
+                    ImGui.EndChild();
+                }
                 
                 // Resizable splitter
                 ImGui.SameLine();
@@ -423,7 +448,105 @@ namespace Compendium
                 float sidePaneWidth = windowSize.X - mainContentWidth - 16f; // Account for splitter and spacing
                 ImGui.BeginChild("SidePane", new float2(sidePaneWidth, 0));
 
-                
+                if (showWindow == "vessels")
+                {
+                    if (selectedVessel != null && selectedVesselObject != null)
+                    {
+                        ImGui.Text(selectedVessel);
+                        DrawBoldSeparator(2.0f, new Vector4(1.0f, 1.0f, 1.0f, 1.0f));
+                        ImGui.NewLine();
+                        ImGui.Text(selectedVessel);
+                        ImGui.Separator();
+                        ImGui.Text("Parent:"); ImGui.SameLine();
+                        ImGui.Text(selectedVesselObject.Parent.Id.ToString());
+
+                        // ImGui.Text("Orbit Parent:"); ImGui.SameLine();
+                        // ImGui.Text(selectedVesselObject.Orbit.Parent.Id.ToString());
+
+                        ImGui.Text("Parts:"); ImGui.SameLine();
+                        ImGui.Text(selectedVesselObject.Parts.Count.ToString());
+
+                        ImGui.Text("Total Mass:"); ImGui.SameLine();
+                        ImGui.Text(selectedVesselObject.TotalMass.ToString() + " kg /" + (selectedVesselObject.TotalMass / 1000f).ToString() + "t");
+                        ImGui.Text("Propellant Mass:"); ImGui.SameLine();
+                        ImGui.Text(selectedVesselObject.PropellantMass.ToString() + " kg /" + (selectedVesselObject.PropellantMass / 1000f).ToString() + "t");
+
+                        
+                        // Crew
+                        if (selectedVesselObject.Crew.Length > 0)
+                        {
+                            ImGui.Separator();
+                            ReadOnlySpan<IVASeat> crew = selectedVesselObject.Crew;
+                            ImGui.Text("Crew:");
+                            for (int i = 0; i < crew.Length; i++)
+                            {
+                                KeyHash crewHash = crew[i].AssignedKittenHash;
+                                string? crewName = Universe.KittenRoster.Find(crewHash).Name;
+                                ImGui.Text("   " + crewName);
+                            }
+                        }
+                        // makes a list of nearby vehicles
+                        Span<Vehicle> nearbyVehicles = selectedVesselObject.NearbyVehicles;
+                        if (nearbyVehicles.Length > 0)
+                        {
+                            ImGui.Separator();
+                            ImGui.Text("Nearby Vehicles:");
+                        for (int i = 0; i < nearbyVehicles.Length; i++)
+                        {
+                            ImGui.Text("   " + nearbyVehicles[i].Id.ToString());
+                        }
+                        }
+
+                        ImGui.NewLine();
+                        // Makes a button to select this vessel as target
+
+                        // If there is no current target set as this vessel, set it as the target.
+                        if (Program.ControlledVehicle != null && Program.ControlledVehicle.Target?.Id != selectedVesselObject.Id)
+                        {
+                                if (ImGui.Button("Set as Target"))
+                            {
+                                if (Program.ControlledVehicle != null)
+                                {
+                                    Universe.SetTargetCommand(Program.ControlledVehicle.Id.ToString(), selectedVesselObject.Id.ToString());
+                                }
+                            }
+                        }
+
+                        // If this vessel is already the current target, show a button to unset it as the target.
+                        else if (Program.ControlledVehicle != null && Program.ControlledVehicle.Target?.Id == selectedVesselObject.Id)
+                        {
+                            if (ImGui.Button("Unset Target"))
+                            {
+                                Universe.UnsetTargetCommand(Program.ControlledVehicle.Id.ToString());
+                            }
+                        }
+                        ImGui.SameLine();
+                        // Button to focus AND control this vessel
+                        if (ImGui.Button("Focus and Control"))
+                        {
+                            KSA.Universe.MoveCameraTo(selectedVesselObject);
+                            Program.ControlledVehicle = selectedVesselObject;
+                        }
+                        ImGui.NewLine();
+
+                        // Button to move camera to this vessel
+                        if (ImGui.Button("Focus Camera"))
+                        {
+                            KSA.Universe.MoveCameraTo(selectedVesselObject);
+                        }
+                        ImGui.SameLine();
+                        // Button to control this vessel
+                        if (ImGui.Button("Control Vessel"))
+                        {
+                            Program.ControlledVehicle = selectedVesselObject;
+                        }
+                    }
+                    ImGui.EndChild(); // End side pane
+                    ConsoleStyle.PopWidgetStyle();
+                    consoleStylePushed = false;
+                    ImGui.End();
+                    return;
+                }
 
                 // First check if the category selected is 'Terms' and make the terms information display
                 if (showWindow == "Terms")
