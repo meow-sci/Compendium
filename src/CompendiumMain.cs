@@ -6,6 +6,7 @@ using KSA;
 using ModMenu;
 using StarMap.API;
 using System.Numerics;
+using System.Text;
 using ImGui = Brutal.ImGuiApi.ImGui;
 
 namespace Compendium
@@ -85,6 +86,7 @@ namespace Compendium
             bool consoleStylePushed = false;
             try
             {
+                RefreshSelectedVesselState();
                 if (!CompendiumWindow)
                 {
                     return;
@@ -420,7 +422,7 @@ namespace Compendium
                         if (ImGui.Button(vessel.Id.ToString()))
                         {
                             selectedVessel = vessel.Id.ToString();
-                            selectedVesselObject = vessel;
+                            RefreshSelectedVesselState();
                         }
                     }
                     // finishes the child pane like the other above does
@@ -481,7 +483,7 @@ namespace Compendium
                             for (int i = 0; i < crew.Length; i++)
                             {
                                 KeyHash crewHash = crew[i].AssignedKittenHash;
-                                string? crewName = Universe.KittenRoster.Find(crewHash).Name;
+                                string? crewName = Universe.KittenRoster.Find(crewHash)?.Name;
                                 ImGui.Text("   " + crewName);
                             }
                         }
@@ -540,6 +542,18 @@ namespace Compendium
                         {
                             Program.ControlledVehicle = selectedVesselObject;
                         }
+
+                        CollectCelestialEncounters(selectedVesselObject, selectedVesselEncounters);
+
+                        DrawCelestialEncounters(selectedVesselObject);
+
+
+
+
+                    }
+                    else if (selectedVessel != null)
+                    {
+                        ImGui.Text("Selected vessel is not available in the current game.");
                     }
                     ImGui.EndChild(); // End side pane
                     ConsoleStyle.PopWidgetStyle();
@@ -1584,6 +1598,7 @@ namespace Compendium
         public void Unload()
         {
             Console.WriteLine("Compendium - Unload");
+            ResetVesselEncounterState();
             Patcher.Unload();
         }
     }

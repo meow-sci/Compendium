@@ -44,6 +44,13 @@ namespace Compendium
             Compendium.DrawProgramMenu();
         }
 
+        [HarmonyPatch(typeof(Universe), nameof(Universe.DeserializeSave))]
+        [HarmonyPrefix]
+        public static void DeserializeSavePrefix()
+        {
+            Compendium.ResetVesselEncounterState();
+        }
+
         [HarmonyPatch(typeof(Astronomical), nameof(Astronomical.ShouldDrawLines), new[] { typeof(Astronomical), typeof(IGameViewport), typeof(Orbit) })]
         [HarmonyPostfix]
         public static void ShouldDrawLinesPostfix(Astronomical astronomical, ref bool __result)
