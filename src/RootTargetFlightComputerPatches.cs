@@ -11,7 +11,6 @@ namespace Compendium
     {
         private static IEnumerable<MethodBase> TargetMethods()
         {
-            yield return AccessTools.Method(typeof(GaugeCanvas), nameof(GaugeCanvas.IsContextVisible));
             yield return AccessTools.Method(typeof(GaugeButtonNavBallMode), nameof(GaugeButtonNavBallMode.IsDisabled));
             yield return AccessTools.Method(typeof(GaugeButtonNavBallMode), nameof(GaugeButtonNavBallMode.OnReleased));
             yield return AccessTools.Method(typeof(Vehicle), "UpdateNavballData");

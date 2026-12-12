@@ -371,7 +371,6 @@ namespace Compendium
                 SaveCompletedAerobrakePass(history);
             ImGui.EndDisabled();
             ImGui.TextWrapped(history.Message);
-            ImGui.TextWrapped("Tracks the selected vessel from atmospheric entry to exit, even with this window closed. View an estimate before entry.");
         }
 
         private static void SaveCompletedAerobrakePass(AerobrakeHistory history)
@@ -533,7 +532,7 @@ namespace Compendium
                 AerobrakeAxisInput input = estimate.Inputs[i];
                 string prefix = aerobrakeAxisNames[i].ToLowerInvariant() + "_";
                 Add(prefix + "direction", selected ? axis.Label : "off");
-                Add(prefix + "rcs_use", selected ? (input.EstimateRcsUse ? "Moderate" : "None") : null);
+                Add(prefix + "rcs_use", selected ? (input.EstimateRcsUse ? input.RcsUseLevelName : "None") : null);
                 Add(prefix + "rcs_mass_flow_kg_s", selected ? input.RcsMassFlowRate : null);
                 Add(prefix + "rcs_propellant_budget_kg", selected ? input.RcsPropellantMass : null);
                 Add(prefix + "predicted_rcs_propellant_used_kg", finished ? input.RcsPropellantUsedAt(result.Duration) : null);

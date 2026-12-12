@@ -679,7 +679,7 @@ namespace Compendium
                         if (selectedCelestial != null)
                         {
                         var celestial = selectedCelestial;
-                        IReadOnlyList<IOrbiter>? children = null;
+                        CopyOnWriteList<IOrbiter>? children = null;
                         if (celestial is IParentBody parentBody && parentBody.Children != null)
                         {
                             children = parentBody.Children;

@@ -21,6 +21,8 @@
 //     directional CdA plus a 0.1 × surface-area skin term.
 //   - Physics-step drag saturation, 1 / (1 + drag × dt), which matches the game's integrator.
 //   - Optional RCS propellant use, which lowers mass during the pass (aerobrakeEstimateRcsUse).
+//   - With RCS use, a lift term from the held attitude: the air hits the body at the angle between inertial velocity and
+//     air-relative velocity, giving lift = q × projected area × CL_α × sin α, perpendicular to the air-relative velocity.
 //   - Lowest point, peak dynamic pressure (q), peak deceleration, speed and energy lost, and the exit orbit's periapsis and apoapsis.
 //   The results report whether the pass completes, impacts, or never reaches the atmosphere.
 //
@@ -62,6 +64,7 @@ namespace Compendium
             bool IsCurrentBody,
             bool IsEstimate);
 
+        private static bool showNotes = false;
         private static readonly List<CelestialEncounter> selectedVesselEncounters = new List<CelestialEncounter>();
         private static CelestialSystem? vesselEncounterSystem;
         private static UniverseTime? vesselEncounterTime;
@@ -175,13 +178,26 @@ namespace Compendium
         private static AerobrakeGrid GetAerobrakeGrid() => aerobrakeMoreAccurate ? AerobrakeMoreAccurateGrid : AerobrakeLessAccurateGrid;
 
         private static bool aerobrakeEstimateRcsUse;
+        private static int aerobrakeRcsUseLevelIndex = 1;
+        // Keys of "encounterIndex-axis" whose detail lines are expanded with the forward line's arrow button.
+        private static readonly System.Collections.Generic.HashSet<string> aerobrakeAxisDetailsOpen = new();
+        private static readonly string[] AerobrakeRcsUseLevelNames = { "Light", "Medium", "Heavy" };
+        // Light and Heavy scale the Medium rate by guessed multipliers, not by measurement.
+        private static readonly double[] AerobrakeRcsUseLevelScales = { 0.5, 1.0, 2.0 };
 
         // The limit the game uses for dynamic pressure (VehicleStructuralLimits.MaxDynamicPressure), in Pa.
         // The game will add more factors figuring out max dynamic pressure and max g loads in the future as the current methods like EffectiveMaxGLoad are not implemented yet.
         private const double AerobrakeMaxDynamicPressure = VehicleStructuralLimits.MaxDynamicPressure;
 
-        // Mean measured tank loss per initial mass per second from the two Titan passes, not sampled nozzle flow.
-        private const double AerobrakeModerateRcsMassFractionPerSecond = 4.75e-6;
+        // Mean measured tank loss per initial mass per second from the two Titan passes, not sampled nozzle flow. This is the Medium level.
+        private const double AerobrakeMediumRcsMassFractionPerSecond = 4.75e-6;
+
+        private static double GetAerobrakeRcsMassFractionPerSecond() => aerobrakeEstimateRcsUse
+            ? AerobrakeMediumRcsMassFractionPerSecond * AerobrakeRcsUseLevelScales[aerobrakeRcsUseLevelIndex]
+            : 0;
+
+        // Lift slope (per radian of air angle) measured from the in-game lift samples above 200 km, with RCS holding the vehicle on OVEL.
+        private const double AerobrakeRcsLiftCoefficientPerRad = 0.06;
 
         // Drag direction per body axis (X, Y, Z): 1 = +axis, -1 = -axis, 0 = not simulated.
         private static readonly int[] aerobrakeAxisDirections = { 1, 0, 0 };
@@ -211,7 +227,11 @@ namespace Compendium
         {
             public bool EstimateRcsUse { get; init; }
             public double RcsPropellantMass { get; init; }
-            public double RcsMassFlowRate => EstimateRcsUse ? Mass * AerobrakeModerateRcsMassFractionPerSecond : 0;
+            // Mesh area projected onto the drag axis (m²); the RCS-held lift term is only applied when it is positive.
+            public double ProjectedArea { get; init; }
+            public double RcsMassFractionPerSecond { get; init; }
+            public string RcsUseLevelName { get; init; } = "None";
+            public double RcsMassFlowRate => EstimateRcsUse ? Mass * RcsMassFractionPerSecond : 0;
             public double RcsPropellantUsedAt(double elapsedSeconds) => !EstimateRcsUse ? 0
                 : Math.Min(RcsPropellantMass, RcsMassFlowRate * Math.Max(0, elapsedSeconds));
             public double MassAt(double elapsedSeconds) => Mass - RcsPropellantUsedAt(elapsedSeconds);
@@ -692,13 +712,45 @@ namespace Compendium
                 return (dragX, dragY);
             }
 
-            // Gravity plus drag.
+            // Lift from a held attitude. The body is held on a fixed inertial axis, so the air meets it at angle α between the
+            // inertial velocity and the air-relative velocity. Lift = q × projected area × CL_α × sin α, perpendicular to the air
+            // velocity and pointing away from the body. Only applies with RCS use and a mesh, so weathervane passes are unchanged.
+            // α is the idealized held-attitude angle. RCS oscillations that add to the real α are not modeled.
+            (double, double) LiftAcceleration(double px, double py, double qx, double qy, double elapsedSeconds)
+            {
+                if (!axis.EstimateRcsUse || axis.ProjectedArea <= 0) return (0.0, 0.0);
+                double distance = Math.Sqrt(px * px + py * py);
+                double altitude = distance - radius;
+                if (altitude >= atmosphere.Height) return (0.0, 0.0);
+                double relativeX = qx + atmosphereSpinRate * py;
+                double relativeY = qy - atmosphereSpinRate * px;
+                double relativeSpeed = Math.Sqrt(relativeX * relativeX + relativeY * relativeY);
+                double speed = Math.Sqrt(qx * qx + qy * qy);
+                if (relativeSpeed <= 0 || speed <= 0) return (0.0, 0.0);
+
+                double sinAlpha = Math.Abs(qx * relativeY - qy * relativeX) / (speed * relativeSpeed);
+                double density = atmosphere.ComputeDensityAtAltitude(ClampToAtmosphere(atmosphere, altitude));
+                double dynamicPressure = 0.5 * density * relativeSpeed * relativeSpeed;
+                double magnitude = dynamicPressure * axis.ProjectedArea * AerobrakeRcsLiftCoefficientPerRad * sinAlpha / axis.MassAt(elapsedSeconds);
+
+                double perpX = -relativeY / relativeSpeed;
+                double perpY = relativeX / relativeSpeed;
+                if (perpX * px + perpY * py < 0)
+                {
+                    perpX = -perpX;
+                    perpY = -perpY;
+                }
+                return (magnitude * perpX, magnitude * perpY);
+            }
+
+            // Gravity plus drag and, with RCS holding the vehicle on OVEL, the lift from the air angle (see LiftAcceleration).
             (double, double, double, double) Derivative(double px, double py, double qx, double qy, double elapsedSeconds)
             {
                 double distance = Math.Sqrt(px * px + py * py);
                 double gravity = -mu / (distance * distance * distance);
                 var (dragX, dragY) = DragAcceleration(px, py, qx, qy, elapsedSeconds);
-                return (qx, qy, gravity * px + dragX, gravity * py + dragY);
+                var (liftX, liftY) = LiftAcceleration(px, py, qx, qy, elapsedSeconds);
+                return (qx, qy, gravity * px + dragX + liftX, gravity * py + dragY + liftY);
             }
 
             double entrySpeed = Math.Sqrt(vx * vx + vy * vy);
@@ -922,14 +974,14 @@ namespace Compendium
             double energyChange = entryEnergy - encounter.SpecificOrbitalEnergy;
             Vehicle? vessel = Program.ControlledVehicle;
             double? energyChangeTotal = vessel is null ? null : (energyChange * vessel.TotalMass) / 1e6;
-            ImGui.Text($"      Pre-encounter energy change required: {energyChange / 1e6:N3} MJ/kg ({energyChangeTotal:N3} MJ total)");
+            //ImGui.Text($"      Pre-encounter energy change required: {energyChange / 1e6:N3} MJ/kg ({energyChangeTotal:N3} MJ total)");
 
             if (estimate.CourseChange is { } course)
             {
-                ImGui.Text($"      Course change: {course.DeltaV:N1} m/s burn dv");
-                
                 string postOrbit = entryEnergy > 1e3 ? "hyperbolic" : entryEnergy < -1e3 ? "elliptic" : "parabolic";
-                ImGui.Text($"      Post-burn orbit: {postOrbit}");
+                ImGui.Text($"      Course change required: {course.DeltaV:N1} m/s burn dv");
+                ImGui.SameLine();
+                ImGui.Text($" / Post-burn orbit: {postOrbit}");
             }
             if (periapsisAltitude >= atmosphere.Height)
             {
@@ -991,8 +1043,23 @@ namespace Compendium
                 double peakDecelerationG = peakDeceleration / 9.80665;
                 string decelerationFormat = Math.Abs(peakDeceleration) < 0.01 ? "N4" : "N2";
                 ImGui.Text(prefix);
-                ImGui.Text($"          Peak deceleration {peakDeceleration.ToString(decelerationFormat)} m/s² ({peakDecelerationG.ToString(decelerationFormat)} g)");
-                ImGui.Text($"          Speed lost {axis.Pass.SpeedLost:N1} m/s, energy lost {axis.Pass.EnergyLost / 1e6:N3} MJ/kg");
+                ImGui.SameLine();
+                string detailsKey = $"{encounterIndex}-{aerobrakeAxisNames[i]}";
+                bool showDetails = aerobrakeAxisDetailsOpen.Contains(detailsKey);
+                if (ImGui.ArrowButton($"AerobrakeAxisDetails##{detailsKey}", showDetails ? ImGuiDir.Up : ImGuiDir.Down))
+                {
+                    if (showDetails) aerobrakeAxisDetailsOpen.Remove(detailsKey);
+                    else aerobrakeAxisDetailsOpen.Add(detailsKey);
+                }
+
+                string apoapsis = double.IsNaN(axis.Pass.ApoapsisAltitude)
+                    ? "unbound after exit"
+                    : $"apoapsis after exit {axis.Pass.ApoapsisAltitude / 1000.0:N1} km";
+                string periapsisAfter = double.IsNaN(axis.Pass.PeriapsisAltitudeAfter)
+                    ? string.Empty
+                    : $", periapsis after exit {axis.Pass.PeriapsisAltitudeAfter / 1000.0:N1} km";
+                ImGui.Text($"          {apoapsis}{periapsisAfter}");
+
                 bool qInKilopascals = axis.Pass.PeakDynamicPressure >= 5000.0;
                 double qScale = qInKilopascals ? 1000.0 : 1.0;
                 string qUnit = qInKilopascals ? "kPa" : "Pa";
@@ -1001,33 +1068,32 @@ namespace Compendium
                     ImGui.TextColored(in ConsoleStyle.Danger, peakQText);
                 else
                     ImGui.Text(peakQText);
-                ImGui.Text("          Predicted maximum Mach number " + $"{machNumber:N2}");
-                // Same reference as the energy lost above: entry energy at the chosen periapsis, minus the pass loss.   
-                // a value of zero orbital energy means the orbit is just at the escape threshold.
-                // a value of negative orbital energy means the orbit is bound, while positive means the orbit is unbound.
-                double finalEnergy = entryEnergy - axis.Pass.EnergyLost;
-                ImGui.Text($"          Orbital energy MJ/kg: entry at periapsis {entryEnergy / 1e6:N3}, aerobrake loss {-axis.Pass.EnergyLost / 1e6:+0.000;-0.000;0.000}, final {finalEnergy / 1e6:N3}");
-                string apoapsis = double.IsNaN(axis.Pass.ApoapsisAltitude)
-                    ? "unbound after exit"
-                    : $"apoapsis after exit {axis.Pass.ApoapsisAltitude / 1000.0:N1} km";
-                string periapsisAfter = double.IsNaN(axis.Pass.PeriapsisAltitudeAfter)
-                    ? string.Empty
-                    : $", periapsis after exit {axis.Pass.PeriapsisAltitudeAfter / 1000.0:N1} km";
-                ImGui.Text($"          Time in atmosphere {FormatDuration(axis.Pass.Duration)}, {apoapsis}{periapsisAfter}");
-                AerobrakeAxisInput input = estimate.Inputs[i];
-                if (input.EstimateRcsUse)
+
+                if (showDetails)
                 {
-                    ImGui.Text($"          Estimated RCS propellant used {input.RcsPropellantUsedAt(axis.Pass.Duration):N1} kg, final mass {input.MassAt(axis.Pass.Duration):N1} kg (no net thrust)");
-                    if (input.RcsRunsOutBy(axis.Pass.Duration))
+                    ImGui.Text($"          Peak deceleration {peakDeceleration.ToString(decelerationFormat)} m/s² ({peakDecelerationG.ToString(decelerationFormat)} g)");
+                    ImGui.Text($"          Speed lost {axis.Pass.SpeedLost:N1} m/s, energy lost {axis.Pass.EnergyLost / 1e6:N3} MJ/kg");
+                    ImGui.Text("          Predicted maximum Mach number " + $"{machNumber:N2}");
+                    // Same reference as the energy lost above: entry energy at the chosen periapsis, minus the pass loss.   
+                    // a value of zero orbital energy means the orbit is just at the escape threshold.
+                    // a value of negative orbital energy means the orbit is bound, while positive means the orbit is unbound.
+                    double finalEnergy = entryEnergy - axis.Pass.EnergyLost;
+                    ImGui.Text($"          Orbital energy MJ/kg: entry at periapsis {entryEnergy / 1e6:N3}, aerobrake loss {-axis.Pass.EnergyLost / 1e6:+0.000;-0.000;0.000}, final {finalEnergy / 1e6:N3}");
+                    ImGui.Text($"          Time in atmosphere {FormatDuration(axis.Pass.Duration)}");
+                    AerobrakeAxisInput input = estimate.Inputs[i];
+                    if (input.EstimateRcsUse)
                     {
-                        ImGui.SameLine();
-                        ImGui.TextColored(in ConsoleStyle.Danger, "(warning - rcs fuel may run out)");
+                        ImGui.Text($"          Estimated RCS propellant used {input.RcsPropellantUsedAt(axis.Pass.Duration):N1} kg, final mass {input.MassAt(axis.Pass.Duration):N1} kg (no net thrust)");
+                        if (input.RcsRunsOutBy(axis.Pass.Duration))
+                        {
+                            ImGui.SameLine();
+                            ImGui.TextColored(in ConsoleStyle.Danger, "(warning - rcs fuel may run out)");
+                        }
                     }
-                }
-                if (!double.IsNaN(axis.Pass.ClosestAltitude))
-                {
-                    // The game's closest approach ignores drag; this is the lowest point of the simulated drag path.
-                    ImGui.Text($"          Closest approach with drag {axis.Pass.ClosestAltitude / 1000.0:N1} km at {axis.Pass.ClosestSpeed:N1} m/s,");
+                    if (!double.IsNaN(axis.Pass.ClosestAltitude))
+                    {
+                        ImGui.Text($"          Closest approach with drag {axis.Pass.ClosestAltitude / 1000.0:N1} km at {axis.Pass.ClosestSpeed:N1} m/s,");
+                    }
                 }
             }
         }
@@ -1093,16 +1159,37 @@ namespace Compendium
 
         private static void DrawCelestialEncounters(Vehicle vessel)
         {
-            ImGui.Separator();
-            if (ImGui.Button("Force refresh aerobrake inputs"))
+            ImGui.NewLine(); ImGui.Separator();
+            PushTheFont(1.7f); ImGui.Text("Aerobrake Encounter Estimator"); PopTheFont();
+            ImGui.NewLine();
+            // if (ImGui.Button("Force refresh aerobrake inputs"))
+            // {
+            //     RefreshSelectedVesselState();
+            //     ClearVesselEncounterCaches();
+            //     GetAerobrakeHistory(vessel).Predictions.Clear();
+            //     CollectCelestialEncounters(vessel, selectedVesselEncounters);
+            // }
+            //DrawAerobrakeLogControls(vessel);
+            //ImGui.Separator();
+
+            // Like done below, creates an arrow button toggle to show or hide, but this time for notes
+            
+            if (ImGui.ArrowButton("##ShowNotes", showNotes ? ImGuiDir.Down : ImGuiDir.Right))
+                showNotes = !showNotes;
+            ImGui.SameLine();
+            ImGui.Text("Notes");
+            if (showNotes)
             {
-                RefreshSelectedVesselState();
-                ClearVesselEncounterCaches();
-                GetAerobrakeHistory(vessel).Predictions.Clear();
-                CollectCelestialEncounters(vessel, selectedVesselEncounters);
+                ImGui.TextWrapped("Notes:");
+                ImGui.TextWrapped("- Estimates for aerobraking encounters depend on the slider selected or live orbit with periapsis and the vehicle's current mass.  Leaving your vehicle RCS on while timewarping to the encounter could dramatically change the estimate / outcome.");
+                ImGui.TextWrapped("- Vehicle stability holding it's direction during the encounter can significantly affect aerobraking result.  Heavy RCS use because a vehicle is aerodynamically unstable can dramatically affect the real outcome.");
+                ImGui.TextWrapped("- Best results vs estimates typically occur when the vehicle naturally has aerodynamic stability with minimal attitude oscillations.");
+                ImGui.TextWrapped("- Slider entry mode assumes the vehicle soon performs a burn to achieve the periapsis height set by the slider.");
+                ImGui.TextWrapped("- Be sure to estimate using the axis direction that the vehicle will be pointing velocity-forward during the encounter. :)");
+                ImGui.NewLine();
             }
-            DrawAerobrakeLogControls(vessel);
-            ImGui.Separator();
+
+
             ForceRealtimeForUnreachableSliderEstimate(vessel, vessel.GetBarometricAltitude());
             bool sliderUnavailable = forcedRealtimeEncounter is not null;
             if (!sliderUnavailable)
@@ -1118,7 +1205,7 @@ namespace Compendium
                 ImGui.SameLine();
                 ImGui.TextColored(in ConsoleStyle.Danger, "Slider entry unavailable");
             }
-            ImGui.Text(aerobrakeUseOrbitPeriapsis ? "Using each encounter's live orbit/flight-plan periapsis:" : "Select an aerobrake periapsis height:");
+            //ImGui.Text(aerobrakeUseOrbitPeriapsis ? "Using each encounter's live orbit/flight-plan periapsis:" : "Select an aerobrake periapsis height:");
             float heightSliderMaxKm = GetAerobrakeHeightSliderMaxKm();
             if (!aerobrakeUseOrbitPeriapsis)
                 aerobrakePeriapsisHeightKm = Math.Clamp(aerobrakePeriapsisHeightKm, AerobrakeHeightSliderMinKm, heightSliderMaxKm);
@@ -1130,22 +1217,23 @@ namespace Compendium
                 heightSliderMaxKm,
                 "%.1f");
             ImGui.EndDisabled();
-            ImGui.TextWrapped(aerobrakeUseOrbitPeriapsis
-                ? "Realtime uses the current orbit/plan without a hypothetical periapsis change. It still models a full pass from atmospheric entry."
-                : "Slider estimates assume the vehicle burns now, from its current position, to leave periapsis at the slider height. Only the body it is orbiting now is estimated.");
+            //ImGui.TextWrapped(aerobrakeUseOrbitPeriapsis
+            //    ? "Realtime uses the current orbit/plan without a hypothetical periapsis change. It still models a full pass from atmospheric entry."
+            //    : "Slider estimates assume the vehicle burns now, from its current position, to leave periapsis at the slider height. Only the body it is orbiting now is estimated.");
+            ImGui.NewLine();
             DrawToggleButton("Freeze estimate during encounter##AerobrakeFreezeToggle", aerobrakeFreezeDuringEncounter,
                 () => aerobrakeFreezeDuringEncounter = !aerobrakeFreezeDuringEncounter);
             if (ImGui.IsItemHovered())
             {
                 ImGui.BeginTooltip();
-                ImGui.Text("On: values below the orbital energy line hold for the pass in progress. Off: they update every frame.");
+                ImGui.Text("On: Encounter estimate values freeze during the encounter. Off: they update every frame.");
                 ImGui.EndTooltip();
             }
             DrawToggleButton("Less accurate##AerobrakeAccuracy", !aerobrakeMoreAccurate, () => aerobrakeMoreAccurate = false);
             if (ImGui.IsItemHovered())
             {
                 ImGui.BeginTooltip();
-                ImGui.Text("Less accurate mode uses a faster, less precise simulation.");
+                ImGui.Text("Less accurate uses less grid/step sizes for a faster calculation.");
                 ImGui.EndTooltip();
             };
             ImGui.SameLine();
@@ -1154,15 +1242,31 @@ namespace Compendium
             if (ImGui.IsItemHovered())
             {
                 ImGui.BeginTooltip();
-                ImGui.Text("More accurate mode uses a slower, more precise simulation.");
+                ImGui.Text("More accurate mode uses more grid/step sizes for a slower, more precise calculation.");
                 ImGui.EndTooltip();
             };
 
             DrawToggleButton("Estimate RCS use##AerobrakeRcsUse", aerobrakeEstimateRcsUse,
                 () => aerobrakeEstimateRcsUse = !aerobrakeEstimateRcsUse);
-            ImGui.TextWrapped("Estimates fuel/mass loss only, with no net thrust, using the former Moderate rate.");
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.Text("Estimates fuel/mass loss, asssumes holding an OVEL Prograde/Retrograde attitude.");
+                ImGui.EndTooltip();
+            };
+
             if (aerobrakeEstimateRcsUse)
-                ImGui.Text($"      Assumed RCS consumption {vessel.Props.TotalMass * AerobrakeModerateRcsMassFractionPerSecond:N3} kg/s, limited to available propellant.");
+            {
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(180);
+                ImGui.Combo("RCS use level##AerobrakeRcsUseLevel", ref aerobrakeRcsUseLevelIndex, AerobrakeRcsUseLevelNames, AerobrakeRcsUseLevelNames.Length);
+            }
+
+            if (aerobrakeEstimateRcsUse)
+            {
+                ImGui.Text($"      Assumed RCS consumption {vessel.Props.TotalMass * GetAerobrakeRcsMassFractionPerSecond():N3} kg/s, limited to available propellant.");
+            }
             ImGui.Separator();
             ImGui.Text("Celestial Encounters:");
             ImGui.NewLine();
@@ -1300,6 +1404,44 @@ namespace Compendium
             return table;
         }
 
+        // Mesh area (m²) projected onto the air-flow direction. A solid panel counts when its outward normal faces the air;
+        // a sheet counts on either face, so its |n·air| share is always exposed.
+        private static double ComputeProjectedArea(AeroSurface surface, double3 bodyAxis)
+        {
+            System.Numerics.Vector3 airDirection = (-bodyAxis).ToBepu();
+            BepuUtilities.Vector3Wide.Broadcast(airDirection, out var air);
+            double area = 0;
+
+            ref readonly AeroPanelGeometry solids = ref surface.Solids;
+            for (int i = 0; i < solids.Normals.Length; i++)
+            {
+                BepuUtilities.Vector3Wide.Dot(in solids.Normals[i], in air, out var facing);
+                area += SumLanes(solids, i, -facing);
+            }
+
+            ref readonly AeroPanelGeometry sheets = ref surface.Sheets;
+            for (int i = 0; i < sheets.Normals.Length; i++)
+            {
+                BepuUtilities.Vector3Wide.Dot(in sheets.Normals[i], in air, out var facing);
+                area += SumLanes(sheets, i, System.Numerics.Vector.Abs(facing));
+            }
+            return area;
+
+            // Adds the areas of the panels in block i whose exposure is positive, ignoring padded lanes past the panel count.
+            static double SumLanes(AeroPanelGeometry panels, int block, System.Numerics.Vector<float> exposure)
+            {
+                double sum = 0;
+                var areas = panels.Areas[block];
+                for (int lane = 0; lane < System.Numerics.Vector<float>.Count; lane++)
+                {
+                    int panel = block * System.Numerics.Vector<float>.Count + lane;
+                    if (panel < panels.Count && exposure[lane] > 0)
+                        sum += exposure[lane] * areas[lane];
+                }
+                return sum;
+            }
+        }
+
         // CdA / mass (m²/kg) for each selected axis; unselected axes are left out of the simulation.
         // The game's surface-flow model is used whenever the vehicle has an aero mesh. Without a mesh, the directional CdA is used, plus
         // the game's skin-friction term (0.1 × total surface area).
@@ -1328,7 +1470,10 @@ namespace Compendium
                 inputs[i] = input with
                 {
                     EstimateRcsUse = aerobrakeEstimateRcsUse,
-                    RcsPropellantMass = aerobrakeEstimateRcsUse ? Math.Clamp(vessel.PropellantMass, 0, mass) : 0
+                    RcsPropellantMass = aerobrakeEstimateRcsUse ? Math.Clamp(vessel.PropellantMass, 0, mass) : 0,
+                    RcsMassFractionPerSecond = GetAerobrakeRcsMassFractionPerSecond(),
+                    RcsUseLevelName = aerobrakeEstimateRcsUse ? AerobrakeRcsUseLevelNames[aerobrakeRcsUseLevelIndex] : "None",
+                    ProjectedArea = aerobrakeEstimateRcsUse && surface != null ? ComputeProjectedArea(surface, GetAerobrakeAxisVector(i, direction)) : 0
                 };
             }
             return inputs;
