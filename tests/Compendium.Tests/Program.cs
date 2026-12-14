@@ -27,6 +27,61 @@ static void Run()
         ?? target.GetType().GetProperty(name, instanceFlags)?.GetValue(target);
     FieldInfo StaticField(string name) => mod.GetField(name, staticFlags)!;
     object Empty(Type type) => RuntimeHelpers.GetUninitializedObject(type);
+    int checks = 0;
+    void Check(bool success, string message)
+    {
+        if (!success) throw new Exception(message);
+        checks++;
+        Console.WriteLine("PASS: " + message);
+    }
+
+    Type vehicleType = ksa.GetType("KSA.Vehicle", true)!;
+    Type burnType = ksa.GetType("KSA.Burn", true)!;
+    object plannerVehicle = Empty(vehicleType);
+    object computer = Activator.CreateInstance(ksa.GetType("KSA.FlightComputer", true)!)!;
+    vehicleType.GetProperty("FlightComputer")!.SetValue(plannerVehicle, computer);
+    object burnPlan = Get(computer, "BurnPlan")!;
+    object TestBurn()
+    {
+        object burn = Empty(burnType);
+        GC.SuppressFinalize(burn);
+        burnType.GetField("Vehicle")!.SetValue(burn, plannerVehicle);
+        burnType.GetField("Time")!.SetValue(burn, Activator.CreateInstance(ksa.GetType("KSA.UniverseTime", true)!, 100.0));
+        return burn;
+    }
+    object trackedBurn = TestBurn();
+    object otherBurn = TestBurn();
+    burnPlan.GetType().GetMethod("AddBurn")!.Invoke(burnPlan, new[] { otherBurn });
+    Type planner = mod.Assembly.GetType("Compendium.FlightComputerBurnPlanner", true)!;
+    MethodInfo removeBurn = planner.GetMethod("TryRemoveBurn", staticFlags)!;
+    FieldInfo burnBuffer = ksa.GetType("KSA.InputEvents", true)!.GetField("BurnUpdateBuffer")!;
+    object buffer = burnBuffer.GetValue(null)!;
+    int bufferCount = (int)Get(buffer, "Count")!;
+    object?[] removal = { plannerVehicle, trackedBurn, null };
+    Check((bool)removeBurn.Invoke(null, removal)! && (int)Get(burnBuffer.GetValue(null)!, "Count")! == bufferCount,
+        "An already-removed burn does not remove a different burn with equal values");
+    burnPlan.GetType().GetMethod("AddBurn")!.Invoke(burnPlan, new[] { trackedBurn });
+    removal = new object?[] { plannerVehicle, trackedBurn, null };
+    Check(!(bool)removeBurn.Invoke(null, removal)! && (string)removal[2]! != string.Empty
+        && (int)Get(burnBuffer.GetValue(null)!, "Count")! == bufferCount,
+        "An equal earlier burn cannot be removed in place of the tracked burn");
+    burnType.GetField("Time")!.SetValue(trackedBurn, Activator.CreateInstance(ksa.GetType("KSA.UniverseTime", true)!, 200.0));
+    removal = new object?[] { Empty(vehicleType), trackedBurn, null };
+    Check(!(bool)removeBurn.Invoke(null, removal)! && (string)removal[2]! != string.Empty,
+        "A different controlled vehicle cannot remove the tracked burn");
+    removal = new object?[] { plannerVehicle, trackedBurn, null };
+    Check((bool)removeBurn.Invoke(null, removal)! && (string)removal[2]! == string.Empty,
+        "Removing a moved tracked burn returns an empty status");
+    buffer = burnBuffer.GetValue(null)!;
+    object queuedRemoval = ((Array)Get(buffer, "_events")!).GetValue(bufferCount)!;
+    Check((int)Get(buffer, "Count")! == bufferCount + 1
+        && (bool)Get(queuedRemoval, "DeleteBurn")!
+        && ReferenceEquals(Get(queuedRemoval, "Burn"), trackedBurn)
+        && ReferenceEquals(Get(queuedRemoval, "FlightComputer"), computer),
+        "The game receives a delete event for the exact tracked burn");
+    buffer.GetType().GetField("Count")!.SetValue(buffer, bufferCount);
+    burnBuffer.SetValue(null, buffer);
+
     object body = Empty(ksa.GetType("KSA.PlanetaryBody", true)!);
     object atmosphere = Empty(ksa.GetType("KSA.PhysicalAtmosphere", true)!);
     object Vector(double x, double y = 0, double z = 0) =>
@@ -101,14 +156,6 @@ static void Run()
     Dictionary<string, object?> Fields(object history) =>
         ((IEnumerable)Call("BuildAerobrakeLogFields", Get(history, "Completed"))!)
             .Cast<object>().ToDictionary(field => (string)Get(field, "Item1")!, field => Get(field, "Item2"));
-    int checks = 0;
-    void Check(bool success, string message)
-    {
-        if (!success) throw new Exception(message);
-        checks++;
-        Console.WriteLine("PASS: " + message);
-    }
-
     object h = History();
     Observe(h, Sample(10, 110, -10));
     Check(Get(h, "Completed") == null, "Outside atmosphere alone cannot complete a pass");

@@ -23,7 +23,8 @@
 //   - Optional RCS propellant use, which lowers mass during the pass (aerobrakeEstimateRcsUse).
 //   - With RCS use, a lift term from the held attitude: the air hits the body at the angle between inertial velocity and
 //     air-relative velocity, giving lift = q × projected area × CL_α × sin α, perpendicular to the air-relative velocity.
-//   - Lowest point, peak dynamic pressure (q), peak deceleration, speed and energy lost, and the exit orbit's periapsis and apoapsis.
+//   - Lowest point, peak dynamic pressure (q), peak deceleration, speed and energy lost, aerodynamic delta-v (the vector
+//     integral of drag and lift, excluding gravity), and the exit orbit's periapsis and apoapsis.
 //   The results report whether the pass completes, impacts, or never reaches the atmosphere.
 //
 // Output: DrawRefinedAerobrakeEstimate shows the per-axis pass results for the selected drag directions. The Less/More
@@ -70,7 +71,7 @@ namespace Compendium
         private static UniverseTime? vesselEncounterTime;
 
         // The vehicle's current state about its parent body (flight plan patch 0). Parent is null when there is none.
-        private readonly record struct ImmediateBurnState(Celestial? Parent, double Radius, double RadialSpeed, double AngularMomentum, double SpecificOrbitalEnergy);
+        private readonly record struct ImmediateBurnState(Celestial? Parent, double Radius, double RadialSpeed, double AngularMomentum, double SpecificOrbitalEnergy, UniverseTime Time);
 
         private static ImmediateBurnState immediateBurnState;
         // Live orbit state of the vehicle, kept apart from immediateBurnState, which shows the frozen snapshot during a pass.
@@ -109,11 +110,44 @@ namespace Compendium
             double speed = state.VelocityCci.Length();
             double mu = ((IParentBody)parent).Mu;
             return new ImmediateBurnState(parent, radius, double3.Dot(state.PositionCci, state.VelocityCci) / radius,
-                double3.Cross(state.PositionCci, state.VelocityCci).Length(), 0.5 * speed * speed - mu / radius);
+                double3.Cross(state.PositionCci, state.VelocityCci).Length(), 0.5 * speed * speed - mu / radius, now);
+        }
+
+        // Burns from the Plan button are placed this many seconds after the press. The course is recomputed from the orbit state at that time.
+        private const double PlanLeadSeconds = 60.0;
+
+        // Last Plan button result shown under the course line. Empty when there is nothing to report.
+        private static string planStatus = string.Empty;
+        private static Burn? plannedCourseChangeBurn;
+        private static Celestial? planStatusBody;
+
+        // Recomputes the course change for the lead time and adds it as a flight computer burn. Returns false with the reason in status when it cannot be added.
+        private static bool TryPlanCourseChangeBurn(Vehicle vehicle, CelestialEncounter encounter, PhysicalAtmosphere atmosphere, double periapsisAltitude, out Burn? burn, out string status)
+        {
+            burn = null;
+            UniverseTime planTime = Universe.GetElapsedTime() + PlanLeadSeconds;
+            PatchedConic? patch = vehicle.FlightPlan.TryFindPatch(planTime);
+            if (patch == null)
+            {
+                status = "No flight plan patch at burn time.";
+                return false;
+            }
+            CourseChangePlan plan = ComputeImmediateBurn(atmosphere, encounter, periapsisAltitude, ComputeImmediateBurnState(patch.Orbit, planTime));
+            if (!plan.Feasible)
+            {
+                status = "Course change is not feasible at burn time.";
+                return false;
+            }
+            if (!FlightComputerBurnPlanner.TryAddBurn(vehicle, planTime, plan.DeltaVVlf, out burn, out status)) return false;
+            status = $"burn added at +{PlanLeadSeconds:N0} s ({plan.DeltaV:N1} m/s).";
+            return true;
         }
 
         internal static void ResetVesselEncounterState()
         {
+            planStatus = string.Empty;
+            plannedCourseChangeBurn = null;
+            planStatusBody = null;
             ResetAerobrakeTracking(clearCompleted: true);
             selectedVesselObject = null;
             vesselEncounterSystem = null;
@@ -220,7 +254,8 @@ namespace Compendium
             double ClosestSpeed = double.NaN,
             double ClosestDynamicPressure = double.NaN,
             double ExitSemiLatusRectum = double.NaN,
-            double ExitEccentricity = double.NaN);
+            double ExitEccentricity = double.NaN,
+            double AerodynamicDeltaV = double.NaN);
 
         // CdA/m at the initial mass; optional RCS consumption reduces mass as the simulated pass advances.
         private readonly record struct AerobrakeAxisInput(bool Selected, double CdAOverMass, double Mass, AerobrakeSurfaceDragTable? SurfaceTable)
@@ -348,14 +383,21 @@ namespace Compendium
 
         // Slider-mode burn that leaves an orbit with its periapsis at the slider height. Infeasible plans have NaN fields.
         // AngularMomentum and SpecificEnergy describe the post-burn orbit. BurnAltitude is above the surface.
-        private readonly record struct CourseChangePlan(bool Feasible, double AngularMomentum, double SpecificEnergy, double DeltaV, double BurnAltitude, double Eccentricity);
+        // BurnTime and DeltaVVlf (vehicle-local: X prograde, Y normal, Z outward) give the burn that the Plan button adds to the flight plan.
+        private readonly record struct CourseChangePlan(bool Feasible, double AngularMomentum, double SpecificEnergy, double DeltaV, double BurnAltitude, double Eccentricity,
+            UniverseTime BurnTime, double3 DeltaVVlf);
 
-        private static readonly CourseChangePlan InfeasibleCourseChange = new CourseChangePlan(false, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN);
+        private static readonly CourseChangePlan InfeasibleCourseChange = new CourseChangePlan(false, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN,
+            UniverseTime.Zero, new double3(double.NaN, double.NaN, double.NaN));
 
         // Angular momentum (m²/s) used by the estimate. Realtime keeps the live orbit (courseChange is null). Slider mode uses the immediate-burn orbit.
-        private static bool TryGetEstimateAngularMomentum(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude, out double angularMomentum, out CourseChangePlan? courseChange)
+        private static bool TryGetEstimateAngularMomentum(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude, out double angularMomentum, out CourseChangePlan? courseChange) =>
+            TryGetEstimateAngularMomentum(atmosphere, encounter, periapsisAltitude, frozenEncounterEstimate, aerobrakeUseOrbitPeriapsis, immediateBurnState, out angularMomentum, out courseChange);
+
+        // Same as above, with the estimate state passed in so the impact search can run on a snapshot off the UI thread.
+        private static bool TryGetEstimateAngularMomentum(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude, FrozenEncounterEstimate? frozenHeld, bool useOrbitPeriapsis, ImmediateBurnState burn, out double angularMomentum, out CourseChangePlan? courseChange)
         {
-            if (TryGetFrozenEstimate(encounter, out FrozenEncounterEstimate frozen) && frozen.PeriapsisAltitude == periapsisAltitude)
+            if (frozenHeld is { } frozen && IsFrozenEncounter(frozen, encounter) && frozen.PeriapsisAltitude == periapsisAltitude)
             {
                 if (frozen.Plan is not { } heldPlan)
                 {
@@ -367,13 +409,13 @@ namespace Compendium
                 courseChange = heldPlan;
                 return heldPlan.Feasible;
             }
-            if (aerobrakeUseOrbitPeriapsis)
+            if (useOrbitPeriapsis)
             {
                 angularMomentum = ComputeSpecificAngularMomentum(encounter);
                 courseChange = null;
                 return true;
             }
-            CourseChangePlan plan = ComputeImmediateBurn(atmosphere, encounter, periapsisAltitude);
+            CourseChangePlan plan = ComputeImmediateBurn(atmosphere, encounter, periapsisAltitude, burn);
             angularMomentum = plan.AngularMomentum;
             courseChange = plan;
             return plan.Feasible;
@@ -381,9 +423,8 @@ namespace Compendium
 
         // Cheapest burn from the vehicle's current position onto an orbit with periapsis at periapsisAltitude. The burn is immediate, so only the post-burn
         // eccentricity is searched. Only the body the vehicle is orbiting now can be estimated.
-        private static CourseChangePlan ComputeImmediateBurn(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude)
+        private static CourseChangePlan ComputeImmediateBurn(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude, ImmediateBurnState burn)
         {
-            ImmediateBurnState burn = immediateBurnState;
             if (burn.Parent == null || !ReferenceEquals(burn.Parent, encounter.Celestial)) return InfeasibleCourseChange;
 
             double mu = ((IParentBody)encounter.Celestial).Mu;
@@ -446,20 +487,40 @@ namespace Compendium
 
             double eccentricity = Math.Exp(bestLogEccentricity);
             double postAngularMomentum = Math.Sqrt(mu * periapsisRadius * (1.0 + eccentricity));
+
+            // Signed components at the chosen eccentricity, with the same radial sign choice as DeltaVAt.
+            double semiLatusRectumBest = periapsisRadius * (1.0 + eccentricity);
+            double bestRadiusRatio = semiLatusRectumBest / burnRadius - 1.0;
+            double bestPostRadial = Math.Sqrt(Math.Max(0.0, mu / semiLatusRectumBest * (eccentricity * eccentricity - bestRadiusRatio * bestRadiusRatio)));
+            double outwardPlus = bestPostRadial - burn.RadialSpeed, outwardMinus = -bestPostRadial - burn.RadialSpeed;
+            double outward = Math.Abs(outwardPlus) <= Math.Abs(outwardMinus) ? outwardPlus : outwardMinus;
+            double tangentialSpeed = burn.AngularMomentum / burnRadius;
+            double tangentialBurn = Math.Sqrt(mu * semiLatusRectumBest) / burnRadius - tangentialSpeed;
+            // VLF X is along the velocity, not the horizontal, so the radial and tangential changes are rotated into that frame.
+            double burnSpeed = Math.Sqrt(burn.RadialSpeed * burn.RadialSpeed + tangentialSpeed * tangentialSpeed);
+            double alongVelocity = burn.RadialSpeed / burnSpeed, alongHorizontal = tangentialSpeed / burnSpeed;
+            double prograde = outward * alongVelocity + tangentialBurn * alongHorizontal;
+            double vlfZ = outward * alongHorizontal - tangentialBurn * alongVelocity;
+
             return new CourseChangePlan(true, postAngularMomentum, ComputeEntryEnergy(mu, postAngularMomentum, periapsisRadius), bestDeltaV,
-                burnRadius - radius, eccentricity);
+                burnRadius - radius, eccentricity, burn.Time, new double3(prograde, 0.0, vlfZ));
         }
 
         // q (Pa) at the periapsis of the estimated orbit. NaN when that periapsis cannot exist with its angular momentum.
-        private static double ComputePeriapsisDynamicPressure(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude)
+        private static double ComputePeriapsisDynamicPressure(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude) =>
+            ComputePeriapsisState(atmosphere, encounter, periapsisAltitude).DynamicPressure;
+
+        // Speed (m/s) and q (Pa) at the periapsis of the estimated orbit; both NaN when that periapsis cannot exist.
+        private static (double Speed, double DynamicPressure) ComputePeriapsisState(PhysicalAtmosphere atmosphere, CelestialEncounter encounter, double periapsisAltitude)
         {
-            if (!TryGetEstimateAngularMomentum(atmosphere, encounter, periapsisAltitude, out double angularMomentum, out _)) return double.NaN;
+            if (!TryGetEstimateAngularMomentum(atmosphere, encounter, periapsisAltitude, out double angularMomentum, out _)) return (double.NaN, double.NaN);
             double mu = ((IParentBody)encounter.Celestial).Mu;
             double radius = encounter.Celestial.MeanRadius;
             double periapsisRadius = radius + periapsisAltitude;
-            if (periapsisRadius > angularMomentum * angularMomentum / mu) return double.NaN;
+            if (periapsisRadius > angularMomentum * angularMomentum / mu) return (double.NaN, double.NaN);
             double entryEnergy = ComputeEntryEnergy(mu, angularMomentum, periapsisRadius);
-            return ComputeDynamicPressure(atmosphere, mu, radius, entryEnergy, periapsisAltitude);
+            double speed = Math.Sqrt(Math.Max(0.0, 2.0 * (entryEnergy + mu / periapsisRadius)));
+            return (speed, ComputeDynamicPressure(atmosphere, mu, radius, entryEnergy, periapsisAltitude));
         }
 
         // Only reads the vehicle's flight plan; results go into the mod-owned list.
@@ -570,7 +631,7 @@ namespace Compendium
                 return true;
             }
             double periapsisAltitude = aerobrakePeriapsisHeightKm * 1000.0;
-            CourseChangePlan plan = ComputeImmediateBurn(atmosphere, current, periapsisAltitude);
+            CourseChangePlan plan = ComputeImmediateBurn(atmosphere, current, periapsisAltitude, immediateBurnState);
             prePass = new FrozenEncounterEstimate(current, live, plan, periapsisAltitude, null);
             return plan.Feasible;
         }
@@ -744,18 +805,21 @@ namespace Compendium
             }
 
             // Gravity plus drag and, with RCS holding the vehicle on OVEL, the lift from the air angle (see LiftAcceleration).
-            (double, double, double, double) Derivative(double px, double py, double qx, double qy, double elapsedSeconds)
+            // The last two values are the non-gravitational (drag + lift) acceleration, integrated for the vehicle's aerodynamic delta-v.
+            (double, double, double, double, double, double) Derivative(double px, double py, double qx, double qy, double elapsedSeconds)
             {
                 double distance = Math.Sqrt(px * px + py * py);
                 double gravity = -mu / (distance * distance * distance);
                 var (dragX, dragY) = DragAcceleration(px, py, qx, qy, elapsedSeconds);
                 var (liftX, liftY) = LiftAcceleration(px, py, qx, qy, elapsedSeconds);
-                return (qx, qy, gravity * px + dragX + liftX, gravity * py + dragY + liftY);
+                double aeroX = dragX + liftX, aeroY = dragY + liftY;
+                return (qx, qy, gravity * px + aeroX, gravity * py + aeroY, aeroX, aeroY);
             }
 
             double entrySpeed = Math.Sqrt(vx * vx + vy * vy);
             double dt = stepFractionOfHeight * atmosphere.Height / entrySpeed;
             double peakDynamicPressure = 0, peakDeceleration = 0, time = 0;
+            double aeroDeltaVx = 0, aeroDeltaVy = 0;
             double closestRadius = double.PositiveInfinity, closestSpeed = double.NaN, closestDynamicPressure = double.NaN;
             bool entered = false, impacted = false, exited = false;
 
@@ -792,14 +856,16 @@ namespace Compendium
                     break;
                 }
 
-                var (k1x, k1y, k1vx, k1vy) = Derivative(x, y, vx, vy, time);
-                var (k2x, k2y, k2vx, k2vy) = Derivative(x + 0.5 * dt * k1x, y + 0.5 * dt * k1y, vx + 0.5 * dt * k1vx, vy + 0.5 * dt * k1vy, time + 0.5 * dt);
-                var (k3x, k3y, k3vx, k3vy) = Derivative(x + 0.5 * dt * k2x, y + 0.5 * dt * k2y, vx + 0.5 * dt * k2vx, vy + 0.5 * dt * k2vy, time + 0.5 * dt);
-                var (k4x, k4y, k4vx, k4vy) = Derivative(x + dt * k3x, y + dt * k3y, vx + dt * k3vx, vy + dt * k3vy, time + dt);
+                var (k1x, k1y, k1vx, k1vy, k1ax, k1ay) = Derivative(x, y, vx, vy, time);
+                var (k2x, k2y, k2vx, k2vy, k2ax, k2ay) = Derivative(x + 0.5 * dt * k1x, y + 0.5 * dt * k1y, vx + 0.5 * dt * k1vx, vy + 0.5 * dt * k1vy, time + 0.5 * dt);
+                var (k3x, k3y, k3vx, k3vy, k3ax, k3ay) = Derivative(x + 0.5 * dt * k2x, y + 0.5 * dt * k2y, vx + 0.5 * dt * k2vx, vy + 0.5 * dt * k2vy, time + 0.5 * dt);
+                var (k4x, k4y, k4vx, k4vy, k4ax, k4ay) = Derivative(x + dt * k3x, y + dt * k3y, vx + dt * k3vx, vy + dt * k3vy, time + dt);
                 x += dt / 6.0 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
                 y += dt / 6.0 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
                 vx += dt / 6.0 * (k1vx + 2.0 * k2vx + 2.0 * k3vx + k4vx);
                 vy += dt / 6.0 * (k1vy + 2.0 * k2vy + 2.0 * k3vy + k4vy);
+                aeroDeltaVx += dt / 6.0 * (k1ax + 2.0 * k2ax + 2.0 * k3ax + k4ax);
+                aeroDeltaVy += dt / 6.0 * (k1ay + 2.0 * k2ay + 2.0 * k3ay + k4ay);
                 time += dt;
             }
 
@@ -822,7 +888,7 @@ namespace Compendium
             }
 
             return new AerobrakePassResult(peakDynamicPressure, peakDeceleration, entrySpeed - exitSpeed, entryEnergy - exitEnergy, time, apoapsisAltitude, false, true, periapsisAltitudeAfter,
-                closestRadius - radius, closestSpeed, closestDynamicPressure, exitSemiLatusRectum, exitEccentricity);
+                closestRadius - radius, closestSpeed, closestDynamicPressure, exitSemiLatusRectum, exitEccentricity, Math.Sqrt(aeroDeltaVx * aeroDeltaVx + aeroDeltaVy * aeroDeltaVy));
         }
 
         // Runs the trajectory simulation at the selected periapsis height, only for the selected axes. Unselected axes are skipped entirely.
@@ -981,7 +1047,32 @@ namespace Compendium
                 string postOrbit = entryEnergy > 1e3 ? "hyperbolic" : entryEnergy < -1e3 ? "elliptic" : "parabolic";
                 ImGui.Text($"      Course change required: {course.DeltaV:N1} m/s burn dv");
                 ImGui.SameLine();
+                bool canPlan = course.Feasible && vessel is not null;
+                ImGui.BeginDisabled(!canPlan);
+                if (ImGui.Button(new ImString($"Plan##aerobrakePlan{encounterIndex}")) && vessel is not null)
+                {
+                    planStatusBody = encounter.Celestial;
+                    TryPlanCourseChangeBurn(vessel, encounter, atmosphere, periapsisAltitude, out plannedCourseChangeBurn, out planStatus);
+                }
+                ImGui.EndDisabled();
+                ImGui.SameLine();
                 ImGui.Text($" / Post-burn orbit: {postOrbit}");
+            }
+            if (planStatus.Length > 0 && ReferenceEquals(planStatusBody, encounter.Celestial))
+            {
+                ImGui.Text($"      Plan: {planStatus}");
+                ImGui.SameLine();
+                if (ImGui.Button(new ImString($"Remove##aerobrakePlanRemove{encounterIndex}")))
+                {
+                    if (plannedCourseChangeBurn is null)
+                    {
+                        planStatus = string.Empty;
+                    }
+                    else if (vessel is null)
+                        planStatus = "No controlled vehicle.";
+                    else if (FlightComputerBurnPlanner.TryRemoveBurn(vessel, plannedCourseChangeBurn, out planStatus))
+                        plannedCourseChangeBurn = null;
+                }
             }
             if (periapsisAltitude >= atmosphere.Height)
             {
@@ -1029,7 +1120,7 @@ namespace Compendium
                 string prefix = $"      {axis.Label} forward: ";
                 if (axis.Pass.Impacted)
                 {
-                     ImGui.TextColored(in ConsoleStyle.Danger, prefix + "Impacts the surface during the pass");
+                     ImGui.TextColored(in ConsoleStyle.Danger, prefix + "Decaying orbit or Impact during the pass");
                     
                     continue;
                 }
@@ -1071,6 +1162,8 @@ namespace Compendium
 
                 if (showDetails)
                 {
+                    ImGui.NewLine();
+                    ImGui.Text($"          Aerodynamic delta-v imparted {axis.Pass.AerodynamicDeltaV:N1} m/s");
                     ImGui.Text($"          Peak deceleration {peakDeceleration.ToString(decelerationFormat)} m/s² ({peakDecelerationG.ToString(decelerationFormat)} g)");
                     ImGui.Text($"          Speed lost {axis.Pass.SpeedLost:N1} m/s, energy lost {axis.Pass.EnergyLost / 1e6:N3} MJ/kg");
                     ImGui.Text("          Predicted maximum Mach number " + $"{machNumber:N2}");
@@ -1093,6 +1186,14 @@ namespace Compendium
                     if (!double.IsNaN(axis.Pass.ClosestAltitude))
                     {
                         ImGui.Text($"          Closest approach with drag {axis.Pass.ClosestAltitude / 1000.0:N1} km at {axis.Pass.ClosestSpeed:N1} m/s,");
+                    }
+                    if (!double.IsNaN(axis.Pass.ClosestAltitude))
+                    {
+                        // Mesh CdA varies with altitude and speed, so it is sampled at closest approach.
+                        double closestCdA = input.CdAOverMassAt(axis.Pass.ClosestAltitude, axis.Pass.ClosestSpeed) * input.Mass;
+                        string area = input.ProjectedArea > 0 ? $"{input.ProjectedArea:N2} m²" : "n/a (no aero mesh)";
+                        string dragCoefficient = input.ProjectedArea > 0 ? $"{closestCdA / input.ProjectedArea:N3}" : "n/a";
+                        ImGui.Text($"          Drag coefficient {dragCoefficient}, Projected area {area}, Cd*A {closestCdA:N2} m²");
                     }
                 }
             }
@@ -1333,7 +1434,13 @@ namespace Compendium
                 DrawRefinedAerobrakeEstimate(refined.Value, encounterIndex, encounter, atmosphere);
                 ImGui.NewLine();
 
-                DrawEncounterAtmosphereChart($"##EncounterAtmosphereChart{encounterIndex}", encounter, periapsisAltitude);
+                string chartId = $"##EncounterAtmosphereChart{encounterIndex}";
+                DrawEncounterAtmosphereChart(chartId, encounter, periapsisAltitude, refined.Value.Inputs, refined.Value.Axes);
+                ImGui.Checkbox(new ImString($"Show periapsis Cd{chartId}"), ref showPeriapsisCdCurves);
+                ImGui.SameLine();
+                ImGui.Checkbox(new ImString($"Show max q and impact lines{chartId}"), ref showMaxQLine);
+                ImGui.SameLine();
+                ImGui.Checkbox(new ImString($"Tall Chart{chartId}"), ref showTallEncounterChart);
                 ImGui.NewLine();
 
                 DrawEncounterOrbitDiagram($"##EncounterOrbitDiagram{encounterIndex}", refined.Value);
@@ -1473,7 +1580,7 @@ namespace Compendium
                     RcsPropellantMass = aerobrakeEstimateRcsUse ? Math.Clamp(vessel.PropellantMass, 0, mass) : 0,
                     RcsMassFractionPerSecond = GetAerobrakeRcsMassFractionPerSecond(),
                     RcsUseLevelName = aerobrakeEstimateRcsUse ? AerobrakeRcsUseLevelNames[aerobrakeRcsUseLevelIndex] : "None",
-                    ProjectedArea = aerobrakeEstimateRcsUse && surface != null ? ComputeProjectedArea(surface, GetAerobrakeAxisVector(i, direction)) : 0
+                    ProjectedArea = surface != null ? ComputeProjectedArea(surface, GetAerobrakeAxisVector(i, direction)) : 0
                 };
             }
             return inputs;
@@ -1486,7 +1593,102 @@ namespace Compendium
         // Inputs that the chart's q curve depends on. Orbit values are compared with a tiny tolerance because they are recomputed each frame.
         private readonly record struct EncounterChartKey(Celestial Celestial, PhysicalAtmosphere Atmosphere, bool UsesOrbitPeriapsis, double SpecificOrbitalEnergy, double ClosestDistance, double SpeedAtClosestApproach, ImmediateBurnState Burn);
 
-        private static readonly Dictionary<string, (EncounterChartKey Key, double[] Pressures)> encounterChartCurves = new Dictionary<string, (EncounterChartKey Key, double[] Pressures)>();
+        private static readonly Dictionary<string, (EncounterChartKey Key, double[] Pressures, double[] Speeds)> encounterChartCurves = new Dictionary<string, (EncounterChartKey Key, double[] Pressures, double[] Speeds)>();
+
+        // Impact boundary per selected axis: the highest periapsis height whose simulated pass hits the surface. Lower periapsis means more drag,
+        // so impacting heights sit below the boundary and the bisection relies on that ordering.
+        private const int ImpactBoundarySearchIterations = 24;
+
+        // Everything the impact search reads, copied on the UI thread so the worker never touches live game or UI state.
+        private readonly record struct ImpactSearchState(CelestialEncounter Encounter, PhysicalAtmosphere Atmosphere, FrozenEncounterEstimate? Frozen, bool UseOrbitPeriapsis, ImmediateBurnState Burn, AerobrakeGrid Grid);
+
+        private static bool PassImpactsAtPeriapsis(ImpactSearchState state, double periapsisAltitude, AerobrakeAxisInput input)
+        {
+            if (!TryGetEstimateAngularMomentum(state.Atmosphere, state.Encounter, periapsisAltitude, state.Frozen, state.UseOrbitPeriapsis, state.Burn, out double angularMomentum, out _)) return false;
+            double mu = ((IParentBody)state.Encounter.Celestial).Mu;
+            double radius = state.Encounter.Celestial.MeanRadius;
+            return SimulateAerobrakePass(state.Atmosphere, mu, radius, angularMomentum, periapsisAltitude, input, state.Encounter.AtmosphereSpinRate, AerobrakePhysicsStepSeconds, state.Grid.StepFractionOfHeight).Impacted;
+        }
+
+        // Returns NaN when a periapsis at the surface does not impact, meaning the axis has no impact line.
+        private static double ComputeImpactBoundaryAltitude(ImpactSearchState state, AerobrakeAxisInput input)
+        {
+            if (!PassImpactsAtPeriapsis(state, 0.0, input)) return double.NaN;
+            double impacting = 0.0, exiting = state.Atmosphere.Height;
+            for (int i = 0; i < ImpactBoundarySearchIterations; i++)
+            {
+                double middle = 0.5 * (impacting + exiting);
+                if (PassImpactsAtPeriapsis(state, middle, input)) impacting = middle;
+                else exiting = middle;
+            }
+            return impacting;
+        }
+
+        // What a boundary result was computed for. Equal requests mean the cached boundaries are still valid.
+        private readonly record struct ImpactBoundaryRequest(EncounterChartKey Key, AerobrakeAxisInput[] Inputs, bool[] Selected, AerobrakeGrid Grid, double AtmosphereSpinRate, double PhysicsStepSeconds);
+
+        private readonly record struct ImpactBoundaryResult(ImpactBoundaryRequest Request, double[] Boundaries);
+
+        private readonly record struct ImpactBoundaryJob(ImpactBoundaryRequest Request, System.Threading.Tasks.Task<double[]> Task);
+
+        private static readonly Dictionary<string, ImpactBoundaryResult> impactBoundaryResults = new Dictionary<string, ImpactBoundaryResult>();
+        private static readonly Dictionary<string, ImpactBoundaryJob> impactBoundaryJobs = new Dictionary<string, ImpactBoundaryJob>();
+
+        // Start at most one new search every this many seconds. Lines stay at their last result while a search runs.
+        private const double ImpactBoundarySearchIntervalSeconds = 0.5;
+        private static long impactBoundaryNextStartTimestamp;
+
+        private static bool SameImpactBoundaryRequest(ImpactBoundaryRequest a, ImpactBoundaryRequest b) =>
+            SameEncounterChartKey(a.Key, b.Key)
+            && a.Grid == b.Grid
+            && a.AtmosphereSpinRate == b.AtmosphereSpinRate
+            && a.PhysicsStepSeconds == b.PhysicsStepSeconds
+            && a.Inputs.AsSpan().SequenceEqual(b.Inputs)
+            && a.Selected.AsSpan().SequenceEqual(b.Selected);
+
+        // Impact boundary height (m) per axis, NaN where the axis is unselected or never impacts. Returns null until the first result exists.
+        // Searches run on a worker thread from a snapshot taken here; completed results are only stored on the UI thread.
+        private static double[]? GetImpactBoundaries(string canvasId, EncounterChartKey key, CelestialEncounter encounter, PhysicalAtmosphere atmosphere, AerobrakeAxisInput[] inputs, RefinedAerobrakeAxis[] axes)
+        {
+            bool[] selected = new bool[axes.Length];
+            for (int a = 0; a < axes.Length; a++) selected[a] = axes[a].Selected && a < inputs.Length;
+            ImpactBoundaryRequest request = new ImpactBoundaryRequest(key, (AerobrakeAxisInput[])inputs.Clone(), selected, GetAerobrakeGrid(), encounter.AtmosphereSpinRate, AerobrakePhysicsStepSeconds);
+
+            if (impactBoundaryJobs.TryGetValue(canvasId, out ImpactBoundaryJob job) && job.Task.IsCompleted)
+            {
+                impactBoundaryJobs.Remove(canvasId);
+                if (job.Task.Status == System.Threading.Tasks.TaskStatus.RanToCompletion)
+                    impactBoundaryResults[canvasId] = new ImpactBoundaryResult(job.Request, job.Task.Result);
+            }
+
+            bool hasResult = impactBoundaryResults.TryGetValue(canvasId, out ImpactBoundaryResult cached);
+            if (hasResult && SameImpactBoundaryRequest(cached.Request, request)) return cached.Boundaries;
+
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!impactBoundaryJobs.ContainsKey(canvasId) && now >= impactBoundaryNextStartTimestamp)
+            {
+                ImpactSearchState state = new ImpactSearchState(encounter, atmosphere, frozenEncounterEstimate, aerobrakeUseOrbitPeriapsis, immediateBurnState, request.Grid);
+                impactBoundaryJobs[canvasId] = new ImpactBoundaryJob(request, System.Threading.Tasks.Task.Run(() => ComputeImpactBoundaries(state, request)));
+                impactBoundaryNextStartTimestamp = now + (long)(ImpactBoundarySearchIntervalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            }
+
+            return hasResult ? cached.Boundaries : null;
+        }
+
+        private static double[] ComputeImpactBoundaries(ImpactSearchState state, ImpactBoundaryRequest request)
+        {
+            double[] boundaries = new double[request.Selected.Length];
+            for (int a = 0; a < boundaries.Length; a++)
+                boundaries[a] = request.Selected[a] ? ComputeImpactBoundaryAltitude(state, request.Inputs[a]) : double.NaN;
+            return boundaries;
+        }
+
+        // Chart overlays, both hidden by default. The periapsis Cd curves use the mesh projected area, so they need an aero mesh.
+        private static bool showPeriapsisCdCurves;
+        private static bool showMaxQLine;
+        private static bool showTallEncounterChart;
+        private static readonly ImColor8[] periapsisCdColors = { new ImColor8(90, 230, 220, 255), new ImColor8(170, 230, 90, 255), new ImColor8(190, 150, 255, 255) };
+        private static readonly ImColor8 maxQColor = new ImColor8(255, 60, 60, 255);
 
         private static bool SameEncounterChartKey(EncounterChartKey a, EncounterChartKey b) =>
             ReferenceEquals(a.Celestial, b.Celestial)
@@ -1504,7 +1706,7 @@ namespace Compendium
         // Axis labels show the value as a plain decimal (e.g. 0.01, 1.00) rather than scientific notation.
         private static string FormatDecadeLabel(int decade) => Math.Pow(10, decade).ToString("F3");
 
-        private static void DrawEncounterAtmosphereChart(string canvasId, CelestialEncounter encounter, double periapsisAltitude)
+        private static void DrawEncounterAtmosphereChart(string canvasId, CelestialEncounter encounter, double periapsisAltitude, AerobrakeAxisInput[] inputs, RefinedAerobrakeAxis[] axes)
         {
             PhysicalAtmosphere? atmosphere = encounter.Celestial.GetPhysicalAtmosphere();
             if (atmosphere == null) return;
@@ -1520,14 +1722,16 @@ namespace Compendium
             if (!encounterChartCurves.TryGetValue(canvasId, out var cachedCurve) || !SameEncounterChartKey(cachedCurve.Key, key))
             {
                 double[] curve = new double[EncounterChartSampleCount];
+                double[] speeds = new double[EncounterChartSampleCount];
                 for (int i = 0; i < EncounterChartSampleCount; i++)
                 {
                     double altitude = top * i / (EncounterChartSampleCount - 1);
-                    // Periapsis q for the reshaped orbit at this height; no value where that periapsis cannot exist.
-                    double periapsisQ = ComputePeriapsisDynamicPressure(atmosphere, encounter, altitude);
+                    // Periapsis speed and q for the reshaped orbit at this height; NaN speed where that periapsis cannot exist.
+                    (double speed, double periapsisQ) = ComputePeriapsisState(atmosphere, encounter, altitude);
+                    speeds[i] = speed;
                     curve[i] = double.IsNaN(periapsisQ) ? 0.0 : periapsisQ;
                 }
-                cachedCurve = (key, curve);
+                cachedCurve = (key, curve, speeds);
                 encounterChartCurves[canvasId] = cachedCurve;
             }
             Array.Copy(cachedCurve.Pressures, encounterChartDynamicPressures, EncounterChartSampleCount);
@@ -1540,19 +1744,49 @@ namespace Compendium
                 maxPeriapsisQ = Math.Max(maxPeriapsisQ, encounterChartDynamicPressures[i]);
             }
 
-            // Same unit rule as the predicted peak q line: Pa below 5000, kPa otherwise, judged on the largest q on the curve.
-            bool qInKilopascals = maxPeriapsisQ >= 5000.0;
+            // Same unit rule as the predicted peak q line: Pa below 5000, kPa otherwise, judged on the largest q shown (the max-q line only when it is shown).
+            double largestQ = showMaxQLine ? Math.Max(maxPeriapsisQ, AerobrakeMaxDynamicPressure) : maxPeriapsisQ;
+            bool qInKilopascals = largestQ >= 5000.0;
             double unitScale = qInKilopascals ? 1000.0 : 1.0;
             string qUnit = qInKilopascals ? "kPa" : "Pa";
             for (int i = 0; i < EncounterChartSampleCount; i++)
                 encounterChartDynamicPressures[i] /= unitScale;
 
+            // Periapsis Cd per selected axis: CdA at the periapsis speed divided by the mesh area projected on that axis.
+            // Points with no periapsis (NaN speed) are skipped. Axes without a mesh have no projected area, so they are skipped too.
+            var cdCurves = new List<(int Axis, double[] Values)>();
+            double maxCd = 0.0;
+            if (showPeriapsisCdCurves)
+            {
+                for (int a = 0; a < inputs.Length && a < axes.Length; a++)
+                {
+                    AerobrakeAxisInput input = inputs[a];
+                    if (!axes[a].Selected || !(input.ProjectedArea > 0)) continue;
+
+                    double[] values = new double[EncounterChartSampleCount];
+                    for (int i = 0; i < EncounterChartSampleCount; i++)
+                    {
+                        double speed = cachedCurve.Speeds[i];
+                        double altitude = top * i / (EncounterChartSampleCount - 1);
+                        values[i] = double.IsNaN(speed) ? double.NaN : input.CdAOverMassAt(altitude, speed) * input.Mass / input.ProjectedArea;
+                        if (!double.IsNaN(values[i])) maxCd = Math.Max(maxCd, values[i]);
+                    }
+                    cdCurves.Add((a, values));
+                }
+            }
+
+            // Impact boundary per selected axis, only computed while the max-q overlay (which holds the impact lines) is shown.
+            double[]? impactBoundaries = showMaxQLine ? GetImpactBoundaries(canvasId, key, encounter, atmosphere, inputs, axes) : null;
+
+            // Cd axis runs from 0 to a whole multiple of its tick step, so tick labels stay on round numbers.
+            double cdStep = maxCd <= 1.0 ? 0.25 : maxCd <= 3.0 ? 0.5 : 1.0;
+            double cdTop = Math.Max(cdStep, Math.Ceiling(maxCd / cdStep) * cdStep);
+
             GetLogDecadeRange(encounterChartDensities, double.NaN, out int densityLow, out int densityHigh);
-            GetLogDecadeRange(encounterChartDynamicPressures, double.NaN, out int qLow, out int qHigh);
+            GetLogDecadeRange(encounterChartDynamicPressures, showMaxQLine ? AerobrakeMaxDynamicPressure / unitScale : double.NaN, out int qLow, out int qHigh);
 
             float2 canvasPosition = ImGui.GetCursorScreenPos();
-            float2 canvasSize = new float2(ImGui.GetContentRegionAvail().X, 300f);
-
+            float2 canvasSize = new float2(ImGui.GetContentRegionAvail().X, showTallEncounterChart ? 600f : 300f);
             int densityStep = Math.Max(1, (int)Math.Ceiling((densityHigh - densityLow) / 6.0));
             int qStep = Math.Max(1, (int)Math.Ceiling((qHigh - qLow) / 6.0));
 
@@ -1563,10 +1797,18 @@ namespace Compendium
             float widestQLabel = 0f;
             for (int decade = qLow; decade <= qHigh; decade += qStep)
                 widestQLabel = Math.Max(widestQLabel, ImGui.CalcTextSize(new ImString(FormatDecadeLabel(decade))).X);
+            // The Cd axis sits to the right of the q labels, so its column is reserved only when its curves are drawn.
+            bool drawCdAxis = showPeriapsisCdCurves && cdCurves.Count > 0;
+            float widestCdLabel = 0f;
+            if (drawCdAxis)
+                for (int tick = 0; tick <= (int)Math.Round(cdTop / cdStep); tick++)
+                    widestCdLabel = Math.Max(widestCdLabel, ImGui.CalcTextSize(new ImString((tick * cdStep).ToString("0.00"))).X);
 
             float minimumSideMargin = canvasSize.X * 0.12f;
             float leftMargin = Math.Max(minimumSideMargin, widestDensityLabel + 28f);
             float rightMargin = Math.Max(minimumSideMargin, widestQLabel + 28f);
+            if (drawCdAxis)
+                rightMargin += widestCdLabel + 36f;
             float topMargin = ImGui.GetFontSize() + 16f;
             float bottomMargin = ImGui.GetFontSize() * 2f + 24f;
             float2 plotTopLeft = new float2(canvasPosition.X + leftMargin, canvasPosition.Y + topMargin);
@@ -1584,6 +1826,7 @@ namespace Compendium
             var densityColor = new ImColor8(102, 180, 255, 255);
             var qColor = new ImColor8(255, 120, 200, 255);
             var selectionColor = new ImColor8(255, 202, 92, 255);
+            var cdAxisColor = new ImColor8(160, 240, 200, 255);
 
             drawList.AddRectFilled(canvasPosition, new float2(canvasPosition.X + canvasSize.X, canvasPosition.Y + canvasSize.Y), panelColor, 0f, ImDrawFlags.None);
 
@@ -1623,6 +1866,21 @@ namespace Compendium
                 drawList.AddText(new float2(plotBottomRight.X + 10f, y - ImGui.GetFontSize() * 0.5f), qColor, new ImString(FormatDecadeLabel(decade)));
             }
 
+            // Cd axis: linear ticks in the column right of the q labels.
+            float cdAxisX = plotBottomRight.X + widestQLabel + 30f;
+            float YAtCd(double cd) => plotBottomRight.Y - plotHeight * (float)Math.Clamp(cd / cdTop, 0.0, 1.0);
+            if (drawCdAxis)
+            {
+                drawList.AddLine(new float2(cdAxisX, plotTopLeft.Y), new float2(cdAxisX, plotBottomRight.Y), cdAxisColor, 2f);
+                for (int tick = 0; tick <= (int)Math.Round(cdTop / cdStep); tick++)
+                {
+                    double cd = tick * cdStep;
+                    float y = YAtCd(cd);
+                    drawList.AddLine(new float2(cdAxisX, y), new float2(cdAxisX + 6f, y), cdAxisColor, 2f);
+                    drawList.AddText(new float2(cdAxisX + 10f, y - ImGui.GetFontSize() * 0.5f), cdAxisColor, new ImString(cd.ToString("0.00")));
+                }
+            }
+
             drawList.AddLine(plotTopLeft, new float2(plotTopLeft.X, plotBottomRight.Y), axisColor, 2f);
             drawList.AddLine(plotBottomRight, new float2(plotBottomRight.X, plotTopLeft.Y), axisColor, 2f);
             drawList.AddLine(new float2(plotTopLeft.X, plotBottomRight.Y), plotBottomRight, axisColor, 2f);
@@ -1631,7 +1889,21 @@ namespace Compendium
             drawList.AddText(new float2(plotTopLeft.X + (plotWidth - ImGui.CalcTextSize(heightTitle).X) * 0.5f, canvasPosition.Y + canvasSize.Y - ImGui.GetFontSize() - 6f), labelColor, heightTitle);
             drawList.AddText(new float2(canvasPosition.X + 6f, canvasPosition.Y + 4f), densityColor, new ImString("Density (kg/m³)"));
             ImString qTitle = new ImString($"q ({qUnit})");
-            drawList.AddText(new float2(canvasPosition.X + canvasSize.X - ImGui.CalcTextSize(qTitle).X - 6f, canvasPosition.Y + 4f), qColor, qTitle);
+            drawList.AddText(new float2(plotBottomRight.X + 10f, canvasPosition.Y + 4f), qColor, qTitle);
+            if (drawCdAxis)
+            {
+                ImString cdTitle = new ImString("Cd");
+                drawList.AddText(new float2(canvasPosition.X + canvasSize.X - ImGui.CalcTextSize(cdTitle).X - 6f, canvasPosition.Y + 4f), cdAxisColor, cdTitle);
+            }
+
+            // Max q: horizontal red line at the structural limit, in the same units as the q curve.
+            if (showMaxQLine)
+            {
+                float maxQY = YAt(AerobrakeMaxDynamicPressure / unitScale, qLow, qHigh);
+                drawList.AddLine(new float2(plotTopLeft.X, maxQY), new float2(plotBottomRight.X, maxQY), maxQColor, 2f);
+                ImString maxQLabel = new ImString($"max q {AerobrakeMaxDynamicPressure / unitScale:0.##} {qUnit}");
+                drawList.AddText(new float2(plotBottomRight.X - ImGui.CalcTextSize(maxQLabel).X - 6f, maxQY - ImGui.GetFontSize() - 2f), maxQColor, maxQLabel);
+            }
 
             for (int i = 1; i < EncounterChartSampleCount; i++)
             {
@@ -1649,16 +1921,62 @@ namespace Compendium
                     qColor, 2f);
             }
 
+            // Periapsis Cd curves, one per selected axis. A NaN point breaks the line rather than drawing to zero.
+            foreach (var (axisIndex, values) in cdCurves)
+            {
+                ImColor8 curveColor = periapsisCdColors[axisIndex % periapsisCdColors.Length];
+                for (int i = 1; i < EncounterChartSampleCount; i++)
+                {
+                    if (double.IsNaN(values[i - 1]) || double.IsNaN(values[i])) continue;
+                    drawList.AddLine(
+                        new float2(XAt(top * (i - 1) / (EncounterChartSampleCount - 1)), YAtCd(values[i - 1])),
+                        new float2(XAt(top * i / (EncounterChartSampleCount - 1)), YAtCd(values[i])),
+                        curveColor, 2f);
+                }
+            }
+
+            // Impact lines: red vertical line at each axis's impact boundary, labelled along the bottom. Axes that never impact get no line.
+            if (impactBoundaries != null)
+            {
+                int impactRow = 0;
+                for (int a = 0; a < impactBoundaries.Length; a++)
+                {
+                    if (double.IsNaN(impactBoundaries[a])) continue;
+                    float impactX = XAt(impactBoundaries[a]);
+                    drawList.AddLine(new float2(impactX, plotTopLeft.Y), new float2(impactX, plotBottomRight.Y), maxQColor, 2f);
+                    ImString impactLabel = new ImString($"{axes[a].Label} impact or decaying orbit at or below {impactBoundaries[a] / 1000.0:N1} km");
+                    drawList.AddText(new float2(impactX + 6f, plotBottomRight.Y - ImGui.GetFontSize() * (impactRow + 1) - 4f), maxQColor, impactLabel);
+                    impactRow++;
+                }
+            }
+
             // Selected height: vertical line at the chosen periapsis altitude, with a marker on the q curve at the q that periapsis gives.
             float selectedX = XAt(periapsisAltitude);
             drawList.AddLine(new float2(selectedX, plotTopLeft.Y), new float2(selectedX, plotBottomRight.Y), selectionColor, 1.5f);
-            double selectedQ = ComputePeriapsisDynamicPressure(atmosphere, encounter, periapsisAltitude);
+            (double selectedSpeed, double selectedQ) = ComputePeriapsisState(atmosphere, encounter, periapsisAltitude);
             if (!double.IsNaN(selectedQ) && periapsisAltitude < top)
             {
                 float selectedY = YAt(selectedQ / unitScale, qLow, qHigh);
                 drawList.AddCircleFilled(new float2(selectedX, selectedY), 5f, selectionColor);
                 ImString selectedLabel = new ImString($"{periapsisAltitude / 1000.0:N1} km, q {selectedQ / unitScale:0.##} {qUnit}");
                 drawList.AddText(new float2(selectedX + 6f, plotTopLeft.Y + 2f), selectionColor, selectedLabel);
+            }
+
+            // Cd markers at the selected height, one per curve, with the value listed under the selection label.
+            if (drawCdAxis && !double.IsNaN(selectedSpeed) && periapsisAltitude < top)
+            {
+                int labelRow = 1;
+                foreach (var (axisIndex, _) in cdCurves)
+                {
+                    AerobrakeAxisInput input = inputs[axisIndex];
+                    double cdAtSelected = input.CdAOverMassAt(periapsisAltitude, selectedSpeed) * input.Mass / input.ProjectedArea;
+                    if (double.IsNaN(cdAtSelected)) continue;
+                    ImColor8 curveColor = periapsisCdColors[axisIndex % periapsisCdColors.Length];
+                    drawList.AddCircleFilled(new float2(selectedX, YAtCd(cdAtSelected)), 4f, curveColor);
+                    ImString cdLabel = new ImString($"{axes[axisIndex].Label} Cd {cdAtSelected:0.000}");
+                    drawList.AddText(new float2(selectedX + 6f, plotTopLeft.Y + 2f + ImGui.GetFontSize() * labelRow), curveColor, cdLabel);
+                    labelRow++;
+                }
             }
         }
 
