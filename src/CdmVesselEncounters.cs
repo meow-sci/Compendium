@@ -1995,6 +1995,7 @@ namespace Compendium
         {
             double mu = estimate.Mu;
             double radius = estimate.Radius;
+            double radius_plus_atmosphere = radius + estimate.Atmosphere.Height;
             if (!(mu > 0) || !(radius > 0)) return;
 
             double preAngularMomentum = estimate.CurrentAngularMomentum;
@@ -2055,6 +2056,8 @@ namespace Compendium
             var preColor = new ImColor8(102, 180, 255, 255);
             var postColor = new ImColor8(255, 170, 60, 255);
             var bodyColor = new ImColor8(120, 160, 120, 255);
+            // grey with transparency for the shaded body plus atmosphere - grey would be ()
+            var shadedBodyColor = new ImColor8(128, 128, 12, 128);
             drawList.AddRectFilled(canvasPosition, new float2(canvasPosition.X + canvasSize.X, canvasPosition.Y + canvasSize.Y), panelColor, 0f, ImDrawFlags.None);
 
             const float margin = 10f;
@@ -2075,11 +2078,18 @@ namespace Compendium
                     drawList.AddLine(ToScreen(arc[i - 1].X, arc[i - 1].Y), ToScreen(arc[i].X, arc[i].Y), color, 2f);
             }
 
-            if (postArc != null) DrawArc(postArc, postColor);
-            DrawArc(preArc, preColor);
             float2 bodyCenter = ToScreen(0, 0);
+            // Draws first a shaded circle representing the body plus atmosphere.
+            float bodyPixels_plus_atmosphere = (float)Math.Max(1.5, radius_plus_atmosphere * scale);
+            drawList.AddCircleFilled(bodyCenter, bodyPixels_plus_atmosphere, shadedBodyColor);
+            // Next draws the actual body as solid circle over the shaded atmosphere.
             float bodyPixels = (float)Math.Max(1.5, radius * scale);
             drawList.AddCircleFilled(bodyCenter, bodyPixels, bodyColor);
+
+            // Draws the pre- and post-encounter arcs.
+            if (postArc != null) DrawArc(postArc, postColor);
+            DrawArc(preArc, preColor);
+
             if (estimate.Axes.Any(axis => axis.Selected && axis.Pass.Impacted))
             {
                 float armPixels = Math.Max(6f, bodyPixels * 1.5f);
@@ -2088,6 +2098,7 @@ namespace Compendium
                 drawList.AddLine(new float2(bodyCenter.X - armPixels, bodyCenter.Y + armPixels), new float2(bodyCenter.X + armPixels, bodyCenter.Y - armPixels), impactColor, 3f);
             }
 
+            // Legend stuff: draws lines and labels for the current orbit and predicted after encounter.
             float fontHalf = ImGui.GetFontSize() * 0.5f;
             float lineHeight = ImGui.GetFontSize() + 6f;
             float2 legendStart = new float2(canvasPosition.X + 8f, canvasPosition.Y + 8f);
