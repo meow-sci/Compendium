@@ -35,6 +35,37 @@ static void Run()
         Console.WriteLine("PASS: " + message);
     }
 
+    MethodInfo lineOffsets = mod.Assembly.GetType("Compendium.AerobrakeAxisRenderer", true)!
+        .GetMethod("TryGetParallelLineOffsets", staticFlags)!;
+    Type float3Type = numerics.GetType("Brutal.Numerics.float3", true)!;
+    dynamic Float3(float x, float y, float z) => Activator.CreateInstance(float3Type, x, y, z)!;
+    object screenSize = Activator.CreateInstance(numerics.GetType("Brutal.Numerics.int2", true)!, 1920, 1080)!;
+    dynamic camera = Activator.CreateInstance(ksa.GetType("KSA.Camera", true)!, screenSize)!;
+    dynamic lineStart = Float3(-1, -0.5f, -10);
+    dynamic lineEnd = Float3(2, 1, -20);
+    void CheckLineOffsets(string projection)
+    {
+        object?[] parameters = { camera, lineStart, lineEnd, null, null };
+        bool success = (bool)lineOffsets.Invoke(null, parameters)!;
+        dynamic startOffset = parameters[3]!;
+        dynamic endOffset = parameters[4]!;
+        dynamic startSeparation = camera.EgoToScreen(lineStart + startOffset) - camera.EgoToScreen(lineStart - startOffset);
+        dynamic endSeparation = camera.EgoToScreen(lineEnd + endOffset) - camera.EgoToScreen(lineEnd - endOffset);
+        dynamic lineDirection = camera.EgoToScreen(lineEnd) - camera.EgoToScreen(lineStart);
+        Check(success && Math.Abs(startSeparation.Length() - 1) < 0.01
+            && Math.Abs(endSeparation.Length() - 1) < 0.01
+            && Math.Abs(startSeparation.X * lineDirection.X + startSeparation.Y * lineDirection.Y) < 0.01f * lineDirection.Length(),
+            $"{projection} arrow lines are separated by one screen pixel perpendicular to the segment");
+    }
+    CheckLineOffsets("Perspective");
+    camera.SetOrthographic(true);
+    CheckLineOffsets("Orthographic");
+    object?[] collapsedLine = { camera, lineStart, lineStart, null, null };
+    Check(!(bool)lineOffsets.Invoke(null, collapsedLine)!, "A collapsed arrow segment uses the original line");
+    camera.SetOrthographic(false);
+    object?[] behindCamera = { camera, lineStart, Float3(1, 0, 1), null, null };
+    Check(!(bool)lineOffsets.Invoke(null, behindCamera)!, "A segment crossing the camera uses the original line");
+
     Type vehicleType = ksa.GetType("KSA.Vehicle", true)!;
     Type burnType = ksa.GetType("KSA.Burn", true)!;
     object plannerVehicle = Empty(vehicleType);

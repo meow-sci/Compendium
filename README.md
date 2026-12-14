@@ -21,6 +21,10 @@ not the current parent body's periapsis. Switching back restores the slider valu
 (subject to its normal atmosphere bounds). Estimates and chart markers use the
 same selected source.
 
+**Show Selected Axis** draws the chosen velocity-forward body axis as a colored
+arrow from the selected vehicle's center. Clearing the axis selection hides the
+arrow, and loading a save turns the display off.
+
 Both modes simulate a **full pass from atmospheric entry**, including the selected
 RCS assumption. Realtime does not mean a simulation of only the remaining portion
 of a pass already in progress, and future encounters may still be approximate.

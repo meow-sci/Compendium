@@ -51,6 +51,13 @@ namespace Compendium
             Compendium.ResetVesselEncounterState();
         }
 
+        [HarmonyPatch(typeof(Vehicle), nameof(Vehicle.OnPreRender))]
+        [HarmonyPostfix]
+        public static void VehicleOnPreRenderPostfix(Vehicle __instance, IViewport inViewport)
+        {
+            Compendium.DrawSelectedAerobrakeAxis(__instance, inViewport);
+        }
+
         [HarmonyPatch(typeof(Astronomical), nameof(Astronomical.ShouldDrawLines), new[] { typeof(Astronomical), typeof(IGameViewport), typeof(Orbit) })]
         [HarmonyPostfix]
         public static void ShouldDrawLinesPostfix(Astronomical astronomical, ref bool __result)

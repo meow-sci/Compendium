@@ -155,6 +155,7 @@ namespace Compendium
             frozenEncounterEstimate = null;
             forcedRealtimeEncounter = null;
             sliderOverrideEncounter = null;
+            AerobrakeAxisRenderer.ShowSelectedAxis = false;
             ClearVesselEncounterCaches();
         }
 
@@ -236,6 +237,9 @@ namespace Compendium
         // Drag direction per body axis (X, Y, Z): 1 = +axis, -1 = -axis, 0 = not simulated.
         private static readonly int[] aerobrakeAxisDirections = { 1, 0, 0 };
         private static readonly string[] aerobrakeAxisNames = { "X", "Y", "Z" };
+
+        internal static void DrawSelectedAerobrakeAxis(Vehicle vehicle, IViewport viewport) =>
+            AerobrakeAxisRenderer.Draw(vehicle, viewport, selectedVesselObject, aerobrakeAxisDirections);
 
         // Outcome of one simulated atmospheric pass. Speeds/energies are for the vehicle at the atmosphere-top radius.
         // PeriapsisAltitudeAfter is the periapsis of the orbit the vehicle leaves on, which drag has changed from the planned one.
@@ -1102,6 +1106,9 @@ namespace Compendium
                     });
                 }
             }
+            ImGui.SameLine();
+            DrawToggleButton($"Show Selected Axis##AerobrakeAxisShow{encounterIndex}", AerobrakeAxisRenderer.ShowSelectedAxis,
+                () => AerobrakeAxisRenderer.ShowSelectedAxis = !AerobrakeAxisRenderer.ShowSelectedAxis);
 
             if (TryGetFrozenEstimate(encounter, out _))
                 ImGui.TextColored(in ConsoleStyle.Danger, "      Estimates frozen during encounter");
@@ -1437,8 +1444,10 @@ namespace Compendium
                 string chartId = $"##EncounterAtmosphereChart{encounterIndex}";
                 DrawEncounterAtmosphereChart(chartId, encounter, periapsisAltitude, refined.Value.Inputs, refined.Value.Axes);
                 ImGui.Checkbox(new ImString($"Show periapsis Cd{chartId}"), ref showPeriapsisCdCurves);
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Drag coefficient at periapsis at predicted speed");
                 ImGui.SameLine();
                 ImGui.Checkbox(new ImString($"Show max q and impact lines{chartId}"), ref showMaxQLine);
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Max dynamic pressure before vehicle failure and impact lines");
                 ImGui.SameLine();
                 ImGui.Checkbox(new ImString($"Tall Chart{chartId}"), ref showTallEncounterChart);
                 ImGui.NewLine();
@@ -1448,7 +1457,7 @@ namespace Compendium
         }
 
         // Body-frame unit vector of a selected drag axis, pointing along the vehicle's velocity for that drag direction.
-        private static double3 GetAerobrakeAxisVector(int axisIndex, int direction) => axisIndex switch
+        internal static double3 GetAerobrakeAxisVector(int axisIndex, int direction) => axisIndex switch
         {
             0 => new double3(direction, 0, 0),
             1 => new double3(0, direction, 0),
